@@ -69,6 +69,14 @@ const PROVIDER_BADGE: Record<string, string> = {
   anthropic: 'bg-primary/20 text-primary',
   google: 'bg-chart-3/20 text-chart-3',
   deepseek: 'bg-chart-4/20 text-chart-4',
+  openrouter: 'bg-chart-5/20 text-chart-5',
+  opencode: 'bg-chart-1/20 text-chart-1',
+}
+
+// Siglas para não confundir provedores que começam com a mesma letra (OpenRouter x OpenCode).
+const PROVIDER_LABEL: Record<string, string> = {
+  openrouter: 'OR',
+  opencode: 'OC',
 }
 
 export function ProviderBadge({ provider, className }: { provider: string; className?: string }) {
@@ -81,7 +89,7 @@ export function ProviderBadge({ provider, className }: { provider: string; class
       )}
       aria-hidden="true"
     >
-      {provider.charAt(0).toUpperCase()}
+      {PROVIDER_LABEL[provider] ?? provider.charAt(0).toUpperCase()}
     </span>
   )
 }
@@ -167,7 +175,8 @@ export function DropdownMenuContent({
       <DropdownPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'eixo-popover z-50 min-w-[10rem] overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-2xl outline-none',
+          // Rolagem interna quando a lista é maior que o espaço disponível na tela (ex.: muitos modelos de chat).
+          'eixo-popover z-50 max-h-[var(--radix-dropdown-menu-content-available-height,70vh)] min-w-[10rem] overflow-y-auto rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-2xl outline-none',
           className,
         )}
         {...props}

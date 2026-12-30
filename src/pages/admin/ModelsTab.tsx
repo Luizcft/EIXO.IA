@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
+  Clapperboard,
   Eye,
   EyeOff,
   Image as ImageIcon,
@@ -19,8 +20,15 @@ import { toast } from 'sonner'
 import {
   API_STYLES,
   IMAGE_MODELS,
+  MODEL_KINDS,
+  VIDEO_MODELS,
+  classifyModelKind,
+  modelKindLabel,
+  modelKindPlural,
   slugifyProvider,
   type ApiStyle,
+  type ModelKind,
+  type ProviderModelInfo,
 } from '@shared/providers'
 import type { ModelInfo } from '@shared/types'
 import { ProviderBadge, Spinner } from '@/components/ui'
@@ -53,10 +61,28 @@ const KEY_SOURCE_LABEL: Record<string, string> = {
 
 const STYLE_LABEL: Record<string, string> = Object.fromEntries(API_STYLES.map((s) => [s.id, s.label]))
 
+const KIND_BADGE: Record<ModelKind, string> = {
+  chat: 'bg-secondary text-muted-foreground',
+  image: 'bg-sky-500/15 text-sky-300',
+  video: 'bg-violet-500/15 text-violet-300',
+}
+
+function KindBadge({ kind }: { kind: ModelKind }) {
+  return (
+    <span
+      className={cn('shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold', KIND_BADGE[kind])}
+      title={`Tipo principal: ${modelKindLabel(kind)}`}
+    >
+      {modelKindLabel(kind)}
+    </span>
+  )
+}
+
 export function ModelsTab() {
   return (
     <div className="space-y-8">
       <ImageCostsSection />
+      <VideoCostsSection />
       <ProvidersSection />
       <ChatModelsSection />
       <AddModelSection />
@@ -162,6 +188,106 @@ function ImageCostsSection() {
   )
 }
 
+/* ---------------------------- Preço dos vídeos ----------------------------- */
+
+function VideoCostsSection() {
+  const queryClient = useQueryClient()
+  const { data: costs } = useQuery({
+    queryKey: ['video-costs'],
+    queryFn: () => api<{ costs: Record<string, number> }>('/video-costs').then((r) => r.costs),
+  })
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [saving, setSaving] = useState<string | null>(null)
+
+  const save = async (modelId: string, value: number) => {
+    if (!Number.isFinite(value) || value < 1 || value > 100000) {
+      toast.error('Use um valor entre 1 e 100000.')
+      return
+    }
+    setSaving(modelId)
+    try {
+      const result = await api<{ costs: Record<string, number> }>('/admin/video-costs', {
+        method: 'PUT',
+        body: { modelId, cost: value },
+      })
+      queryClient.setQueryData(['video-costs'], result.costs)
+      queryClient.invalidateQueries({ queryKey: ['video-options'] })
+      setDrafts((current) => {
+        const next = { ...current }
+        delete next[modelId]
+        return next
+      })
+      toast.success('Preço do vídeo atualizado.')
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Não foi possível salvar.'))
+    } finally {
+      setSaving(null)
+    }
+  }
+
+  return (
+    <section className="rounded-2xl border border-border bg-card p-5">
+      <h2 className="mb-1 flex items-center gap-2 font-display font-semibold">
+        <Clapperboard className="size-4 text-primary" />
+        Preço dos vídeos por modelo
+      </h2>
+      <p className="mb-4 text-sm text-muted-foreground">
+        Créditos cobrados por <b className="text-foreground">segundo</b> de vídeo em cada modelo. O total é multiplicado
+        pela duração escolhida (ex.: 5s × 100 cr/s = 500 créditos). Padrão: preço de mercado, com 1 crédito = US$ 0,001.
+      </p>
+      <div className="space-y-2">
+        {VIDEO_MODELS.map((model) => {
+          const current = costs?.[model.id] ?? model.marketCostPerSecond
+          const value = drafts[model.id] ?? String(current)
+          const dirty = drafts[model.id] !== undefined && Number(drafts[model.id]) !== current
+          const numeric = Number(value)
+          return (
+            <div
+              key={model.id}
+              className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-secondary/40 px-3 py-2"
+            >
+              <ProviderBadge provider={model.provider} className="size-7 text-xs" />
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-medium">{model.name}</div>
+                <div className="truncate text-[11px] text-muted-foreground">
+                  {model.id} · mercado: {model.marketCostPerSecond} cr/s · {model.durations.join('/')}s
+                </div>
+              </div>
+              <span className="text-[11px] text-muted-foreground">cr/s</span>
+              <input
+                type="number"
+                min={1}
+                max={100000}
+                value={value}
+                aria-label={`Créditos por segundo ${model.name}`}
+                onChange={(event) => setDrafts((d) => ({ ...d, [model.id]: event.target.value }))}
+                className={cn(inputCls, 'w-24')}
+              />
+              <button
+                type="button"
+                onClick={() => void save(model.id, model.marketCostPerSecond)}
+                className="rounded-lg bg-secondary px-2 py-1.5 text-xs text-muted-foreground hover:text-foreground"
+              >
+                Mercado
+              </button>
+              <button
+                type="button"
+                onClick={() => void save(model.id, numeric)}
+                disabled={!dirty || saving === model.id}
+                aria-label="Salvar"
+                title="Salvar"
+                className="rounded-lg bg-gradient-primary p-1.5 text-primary-foreground disabled:opacity-30"
+              >
+                {saving === model.id ? <Spinner className="size-4" /> : <Save className="size-4" />}
+              </button>
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
 /* -------------------------------- Provedores ------------------------------- */
 
 function ProvidersSection() {
@@ -196,14 +322,23 @@ function ProvidersSection() {
   const testConnection = async (provider: AdminProvider) => {
     setTesting(provider.id)
     try {
-      const result = await api<{ ok: boolean; count: number; sample: string[] }>(
-        `/admin/providers/${provider.id}/test`,
-        { method: 'POST' },
-      )
+      const result = await api<{
+        ok: boolean
+        count: number
+        sample: string[]
+        kinds?: { chat: number; image: number; video: number }
+      }>(`/admin/providers/${provider.id}/test`, { method: 'POST' })
+      const kindParts = result.kinds
+        ? [
+            result.kinds.chat ? `${result.kinds.chat} de chat` : '',
+            result.kinds.image ? `${result.kinds.image} de imagem` : '',
+            result.kinds.video ? `${result.kinds.video} de vídeo` : '',
+          ].filter(Boolean)
+        : []
       toast.success(
         `Conexão com ${provider.name} funcionando: ${result.count} modelo(s) encontrado(s)${
-          result.sample.length ? ` (ex.: ${result.sample.slice(0, 3).join(', ')})` : ''
-        }.`,
+          kindParts.length ? ` — ${kindParts.join(', ')}` : ''
+        }${result.sample.length ? ` (ex.: ${result.sample.slice(0, 3).join(', ')})` : ''}.`,
       )
       refresh()
       setDiscovering(provider.id)
@@ -222,9 +357,12 @@ function ProvidersSection() {
       </h2>
       <p className="mb-4 text-sm text-muted-foreground">
         Cadastre <b className="text-foreground">qualquer LLM de qualquer fornecedor</b>: OpenAI, Anthropic, Google,
-        DeepSeek, OpenRouter, Groq, Mistral, xAI, Together, Fireworks, Perplexity, Ollama, LM Studio, vLLM ou qualquer
-        outra API compatível. Escolha o formato de API, informe a URL base e a chave (deixe em branco para servidores
-        locais sem chave). Depois use “Buscar modelos” para adicionar os modelos do provedor com um clique.
+        DeepSeek, OpenRouter, OpenCode, Groq, Mistral, xAI, Together, Fireworks, Perplexity, Ollama, LM Studio, vLLM ou
+        qualquer outra API compatível. Escolha o formato de API, informe a URL base e a chave (deixe em branco para
+        servidores locais sem chave). Depois use “Buscar modelos” para adicionar os modelos do provedor com um clique —
+        o tipo principal de cada um (<b className="text-foreground">chat, imagem ou vídeo</b>) é identificado
+        automaticamente pelos metadados do provedor ou pelo nome do modelo. “Testar conexão” valida a chave de fato
+        (inclusive no OpenRouter) e mostra quantos modelos de cada tipo foram encontrados.
       </p>
 
       {isLoading && <p className="text-sm text-muted-foreground">Carregando…</p>}
@@ -616,34 +754,46 @@ function ProviderModels({
   const [adding, setAdding] = useState<string | null>(null)
   const [addingAll, setAddingAll] = useState(false)
 
+  // Mesma chave e mesmo formato de dados usados em "Adicionar modelo" (lista de modelos do provedor).
   const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['admin-provider-models', provider.id],
-    queryFn: () => api<{ models: string[] }>(`/admin/providers/${provider.id}/models`),
+    queryFn: () =>
+      api<{ models: ProviderModelInfo[] }>(`/admin/providers/${provider.id}/models`).then((res) => res.models),
     retry: false,
     staleTime: 30_000,
   })
 
-  const models = data?.models ?? []
-  const filtered = filter.trim()
-    ? models.filter((code) => code.toLowerCase().includes(filter.trim().toLowerCase()))
+  const models = data ?? []
+  const needle = filter.trim().toLowerCase()
+  const filtered = needle
+    ? models.filter(
+        (info) => info.id.toLowerCase().includes(needle) || (info.name ?? '').toLowerCase().includes(needle),
+      )
     : models
-  const pending = filtered.filter((code) => !existingIds.has(`${provider.id}/${code}`))
+  const pending = filtered.filter((info) => !existingIds.has(`${provider.id}/${info.id}`))
 
-  const addModel = async (code: string) => {
-    const id = `${provider.id}/${code}`
-    setAdding(code)
+  const kindCounts = useMemo(() => {
+    const counts: Record<ModelKind, number> = { chat: 0, image: 0, video: 0 }
+    for (const info of models) counts[info.kind] += 1
+    return counts
+  }, [models])
+
+  const addModel = async (info: ProviderModelInfo) => {
+    const id = `${provider.id}/${info.id}`
+    setAdding(info.id)
     try {
       await api('/admin/models', {
         method: 'POST',
         body: {
           id,
-          name: code.split('/').pop() || code,
+          name: info.name ?? info.id.split('/').pop() ?? info.id,
           provider: provider.id,
           description: `Modelo de ${provider.name}`,
           cost: 5,
+          kind: info.kind,
         },
       })
-      toast.success(`Modelo ${code} adicionado.`)
+      toast.success(`Modelo ${info.id} adicionado como ${modelKindLabel(info.kind).toLowerCase()}.`)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['admin-models'] }),
         queryClient.invalidateQueries({ queryKey: ['models'] }),
@@ -659,16 +809,17 @@ function ProviderModels({
   const addAll = async () => {
     setAddingAll(true)
     let added = 0
-    for (const code of pending.slice(0, 60)) {
+    for (const info of pending.slice(0, 60)) {
       try {
         await api('/admin/models', {
           method: 'POST',
           body: {
-            id: `${provider.id}/${code}`,
-            name: code.split('/').pop() || code,
+            id: `${provider.id}/${info.id}`,
+            name: info.name ?? info.id.split('/').pop() ?? info.id,
             provider: provider.id,
             description: `Modelo de ${provider.name}`,
             cost: 5,
+            kind: info.kind,
           },
         })
         added++
@@ -727,7 +878,8 @@ function ProviderModels({
               className={cn(inputCls, 'max-w-xs flex-1')}
             />
             <span className="text-xs text-muted-foreground">
-              {models.length} modelo(s) encontrado(s) · {pending.length} ainda não adicionado(s)
+              {models.length} modelo(s) encontrado(s) ({kindCounts.chat} chat, {kindCounts.image} imagem, {kindCounts.video}{' '}
+              vídeo) · {pending.length} ainda não adicionado(s)
             </span>
             <div className="flex-1" />
             {pending.length > 0 && (
@@ -754,16 +906,20 @@ function ProviderModels({
           )}
 
           <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
-            {filtered.map((code) => {
-              const id = `${provider.id}/${code}`
+            {filtered.map((info) => {
+              const id = `${provider.id}/${info.id}`
               const exists = existingIds.has(id)
               return (
                 <div
-                  key={code}
+                  key={info.id}
                   className="flex items-center gap-2 rounded-lg bg-secondary/50 px-2.5 py-1.5 text-sm"
                 >
+                  <KindBadge kind={info.kind} />
                   <span className="min-w-0 flex-1 truncate font-mono text-xs" title={id}>
-                    {code}
+                    {info.id}
+                    {info.name && info.name !== info.id && (
+                      <span className="ml-2 font-sans text-muted-foreground">{info.name}</span>
+                    )}
                   </span>
                   {exists ? (
                     <span className="flex items-center gap-1 text-xs text-primary">
@@ -772,11 +928,11 @@ function ProviderModels({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => void addModel(code)}
-                      disabled={adding === code || addingAll}
+                      onClick={() => void addModel(info)}
+                      disabled={adding === info.id || addingAll}
                       className="flex items-center gap-1 rounded-md bg-background px-2 py-1 text-xs hover:bg-accent disabled:opacity-50"
                     >
-                      {adding === code ? <Spinner className="size-3.5" /> : <Plus className="size-3.5" />}
+                      {adding === info.id ? <Spinner className="size-3.5" /> : <Plus className="size-3.5" />}
                       Adicionar
                     </button>
                   )}
@@ -803,10 +959,12 @@ function ChatModelsSection() {
 
   return (
     <section className="rounded-2xl border border-border bg-card p-5">
-      <h2 className="mb-1 font-display font-semibold">Modelos de chat</h2>
+      <h2 className="mb-1 font-display font-semibold">Modelos cadastrados</h2>
       <p className="mb-4 text-sm text-muted-foreground">
-        Ative, desative e defina quantos créditos cada mensagem custa. A ordem define a posição no seletor. O Eixo Nitro
-        escolhe automaticamente entre os modelos ativos (de qualquer provedor).
+        O <b className="text-foreground">tipo principal</b> de cada modelo define onde ele aparece: <b>Chat</b> (seletor
+        do chat e Eixo Nitro), <b>Imagem</b> (aba Imagens) ou <b>Vídeo</b> (aba Vídeos). Modelos de chat podem ser
+        ativados, desativados, testados e ter o custo por mensagem ajustado; a ordem define a posição no seletor. O Eixo
+        Nitro escolhe automaticamente entre os modelos de chat ativos (de qualquer provedor).
       </p>
       <div className="space-y-2">
         {isLoading && <p className="text-sm text-muted-foreground">Carregando…</p>}
@@ -827,6 +985,7 @@ function ModelRow({ model, onChanged }: { model: ModelInfo; onChanged: () => voi
   const [cost, setCost] = useState(String(model.cost))
   const [order, setOrder] = useState(String(model.sort_order))
   const [enabled, setEnabled] = useState(!!model.enabled)
+  const [kind, setKind] = useState<ModelKind>(model.kind ?? 'chat')
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
 
@@ -836,6 +995,7 @@ function ModelRow({ model, onChanged }: { model: ModelInfo; onChanged: () => voi
     setCost(String(model.cost))
     setOrder(String(model.sort_order))
     setEnabled(!!model.enabled)
+    setKind(model.kind ?? 'chat')
   }, [model])
 
   const dirty =
@@ -843,7 +1003,8 @@ function ModelRow({ model, onChanged }: { model: ModelInfo; onChanged: () => voi
     description !== (model.description ?? '') ||
     cost !== String(model.cost) ||
     order !== String(model.sort_order) ||
-    enabled !== !!model.enabled
+    enabled !== !!model.enabled ||
+    kind !== (model.kind ?? 'chat')
 
   const save = async () => {
     const numericCost = Number(cost)
@@ -861,6 +1022,7 @@ function ModelRow({ model, onChanged }: { model: ModelInfo; onChanged: () => voi
           cost: numericCost,
           sort_order: Number(order) || 0,
           enabled,
+          kind,
         },
       })
       toast.success('Modelo atualizado.')
@@ -901,7 +1063,7 @@ function ModelRow({ model, onChanged }: { model: ModelInfo; onChanged: () => voi
   return (
     <div
       className={cn(
-        'grid grid-cols-[auto_1fr] items-start gap-3 rounded-xl border border-border bg-card px-4 py-3 md:grid-cols-[auto_1fr_1.4fr_90px_70px_auto] md:items-center',
+        'grid grid-cols-[auto_1fr] items-start gap-3 rounded-xl border border-border bg-card px-4 py-3 md:grid-cols-[auto_1.1fr_1.2fr_100px_80px_64px_auto] md:items-center',
         !enabled && 'opacity-60',
       )}
     >
@@ -914,15 +1076,22 @@ function ModelRow({ model, onChanged }: { model: ModelInfo; onChanged: () => voi
           className={inputCls}
         />
         <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+          <KindBadge kind={model.kind ?? 'chat'} />
           <span className="truncate font-mono">{model.id}</span>
-          <button
-            type="button"
-            onClick={() => void test()}
-            disabled={testing}
-            className="shrink-0 text-primary hover:underline disabled:opacity-50"
-          >
-            {testing ? 'Testando…' : 'Testar'}
-          </button>
+          {(model.kind ?? 'chat') === 'chat' ? (
+            <button
+              type="button"
+              onClick={() => void test()}
+              disabled={testing}
+              className="shrink-0 text-primary hover:underline disabled:opacity-50"
+            >
+              {testing ? 'Testando…' : 'Testar'}
+            </button>
+          ) : (
+            <span className="shrink-0" title="Modelos de imagem e vídeo são testados nas abas Imagens e Vídeos">
+              teste pela aba {modelKindPlural(model.kind)}
+            </span>
+          )}
         </div>
       </div>
       <input
@@ -932,6 +1101,22 @@ function ModelRow({ model, onChanged }: { model: ModelInfo; onChanged: () => voi
         aria-label="Descrição"
         className={cn(inputCls, 'col-span-2 md:col-span-1')}
       />
+      <label className="text-[11px] text-muted-foreground">
+        Tipo
+        <select
+          value={kind}
+          onChange={(event) => setKind(event.target.value as ModelKind)}
+          aria-label="Tipo principal"
+          title="Tipo principal do modelo"
+          className={cn(inputCls, 'mt-0.5')}
+        >
+          {MODEL_KINDS.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+      </label>
       <label className="text-[11px] text-muted-foreground">
         Créditos
         <input
@@ -999,6 +1184,8 @@ function AddModelSection() {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [cost, setCost] = useState('5')
+  const [kind, setKind] = useState<ModelKind>('chat')
+  const [kindTouched, setKindTouched] = useState(false)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -1012,12 +1199,32 @@ function AddModelSection() {
     enabled: !!provider,
     retry: false,
     staleTime: 30_000,
-    queryFn: () => api<{ models: string[] }>(`/admin/providers/${provider}/models`).then((r) => r.models),
+    queryFn: () =>
+      api<{ models: ProviderModelInfo[] }>(`/admin/providers/${provider}/models`).then((r) => r.models),
   })
 
+  const stripPrefix = (value: string, providerId: string) =>
+    value.trim().replace(new RegExp(`^${providerId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`), '')
+
+  // Tipo principal: usa os metadados do provedor (quando o modelo foi descoberto) ou o nome/código.
+  const autoKindFor = (providerId: string, rawCode: string): ModelKind => {
+    const clean = stripPrefix(rawCode, providerId)
+    const found = (discovered ?? []).find((item) => item.id === clean)
+    if (found) return found.kind
+    return classifyModelKind({ id: `${providerId}/${clean}`, name: clean })
+  }
+
+  useEffect(() => {
+    if (kindTouched || !provider || !code.trim()) return
+    setKind(autoKindFor(provider, code))
+    // Atualiza o tipo detectado quando a lista de modelos do provedor termina de carregar.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [discovered, provider, code, kindTouched])
+
   const submit = async () => {
-    const trimmedCode = code.trim().replace(new RegExp(`^${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`), '')
+    const trimmedCode = stripPrefix(code, provider)
     const id = trimmedCode.startsWith(`${provider}/`) ? trimmedCode : `${provider}/${trimmedCode}`
+    const finalKind: ModelKind = kindTouched ? kind : autoKindFor(provider, trimmedCode)
     if (!provider) {
       toast.error('Escolha o fornecedor. Cadastre um provedor primeiro se necessário.')
       return
@@ -1045,13 +1252,16 @@ function AddModelSection() {
           provider,
           description: description.trim().slice(0, 300),
           cost: numericCost,
+          kind: finalKind,
         },
       })
-      toast.success('Modelo adicionado.')
+      toast.success(`Modelo adicionado como ${modelKindLabel(finalKind).toLowerCase()}.`)
       setCode('')
       setName('')
       setDescription('')
       setCost('5')
+      setKindTouched(false)
+      setKind('chat')
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['models'] }),
         queryClient.invalidateQueries({ queryKey: ['admin-models'] }),
@@ -1083,7 +1293,12 @@ function AddModelSection() {
           Fornecedor
           <select
             value={provider}
-            onChange={(event) => setProvider(event.target.value)}
+            onChange={(event) => {
+              const next = event.target.value
+              setProvider(next)
+              setKindTouched(false)
+              if (code.trim()) setKind(autoKindFor(next, code))
+            }}
             className={cn(inputCls, 'mt-1')}
           >
             {providers.length === 0 && <option value="">Nenhum provedor cadastrado</option>}
@@ -1108,9 +1323,10 @@ function AddModelSection() {
                 const value = event.target.value
                 setCode(value)
                 if (!name.trim()) {
-                  const clean = value.replace(new RegExp(`^${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`), '')
+                  const clean = stripPrefix(value, provider)
                   if (clean.trim()) setName(clean.trim())
                 }
+                if (!kindTouched) setKind(autoKindFor(provider, value))
               }}
               placeholder={discovered?.length ? 'Escolha ou digite o código' : 'nome-do-modelo'}
               list="provider-models"
@@ -1119,13 +1335,13 @@ function AddModelSection() {
           </div>
           <datalist id="provider-models">
             {(discovered ?? []).map((item) => (
-              <option key={item} value={item} />
+              <option key={item.id} value={item.id} />
             ))}
           </datalist>
           {discovering && <span className="mt-1 block text-[11px] text-muted-foreground">Buscando os modelos…</span>}
           {!discovering && discovered && discovered.length > 0 && (
             <span className="mt-1 block text-[11px] text-muted-foreground">
-              {discovered.length} modelos encontrados. Digite para filtrar.
+              {discovered.length} modelos encontrados. Digite para filtrar — o tipo principal é detectado pelo provedor.
             </span>
           )}
         </label>
@@ -1142,7 +1358,45 @@ function AddModelSection() {
         </label>
 
         <label className={labelCls}>
-          Créditos por mensagem
+          Tipo principal
+          <select
+            value={kind}
+            onChange={(event) => {
+              setKind(event.target.value as ModelKind)
+              setKindTouched(true)
+            }}
+            aria-label="Tipo principal"
+            className={cn(inputCls, 'mt-1')}
+          >
+            {MODEL_KINDS.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label} ({item.id})
+              </option>
+            ))}
+          </select>
+          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+            {kindTouched ? (
+              <>
+                Escolhido manualmente.
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKindTouched(false)
+                    setKind(autoKindFor(provider, code))
+                  }}
+                  className="font-medium text-primary underline-offset-2 hover:underline"
+                >
+                  Detectar automaticamente
+                </button>
+              </>
+            ) : (
+              'Identificado automaticamente — ajuste se precisar.'
+            )}
+          </span>
+        </label>
+
+        <label className={labelCls}>
+          {kind === 'chat' ? 'Créditos por mensagem' : 'Créditos (referência)'}
           <input
             type="number"
             min={1}
@@ -1163,6 +1417,13 @@ function AddModelSection() {
             className={cn(inputCls, 'mt-1')}
           />
         </label>
+
+        {kind !== 'chat' && (
+          <p className="text-xs text-muted-foreground sm:col-span-2">
+            Modelos de {modelKindLabel(kind).toLowerCase()} não aparecem no chat nem no Eixo Nitro; a cobrança usa a
+            tabela de preços de {kind === 'image' ? 'imagens (Preço das imagens)' : 'vídeos (Preço dos vídeos)'}.
+          </p>
+        )}
 
         {selected && !selected.has_key && (
           <p className="text-xs text-muted-foreground sm:col-span-2">

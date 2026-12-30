@@ -30,7 +30,7 @@ import {
 } from '@/components/ui'
 import { api, getErrorMessage } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
-import { useModels } from '@/lib/hooks'
+import { useChatModels } from '@/lib/hooks'
 import { cn } from '@/lib/utils'
 
 const CATEGORIES = ['Programação', 'Finanças', 'Marketing Digital', 'Jurídico', 'Educação', 'Produtividade', 'Geral']
@@ -310,7 +310,7 @@ function AgentDialog({
   onClose: () => void
 }) {
   const queryClient = useQueryClient()
-  const { data: models = [] } = useModels()
+  const { data: models = [] } = useChatModels()
   const [form, setForm] = useState<AgentDraft>({})
   const [saving, setSaving] = useState(false)
   const lastSynced = useRef<AgentDraft | null>(null)

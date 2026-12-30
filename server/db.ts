@@ -2,7 +2,14 @@ import { DatabaseSync } from 'node:sqlite'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { IMAGE_MODELS, imageCostKey, type ImageModelOption } from '../shared/providers'
+import {
+  IMAGE_MODELS,
+  VIDEO_MODELS,
+  classifyModelKind,
+  imageCostKey,
+  videoCostKey,
+  type ImageModelOption,
+} from '../shared/providers'
 import { PIX_DEFAULT_PRICE_CENTS_PER_1000 } from '../shared/pix'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -10,8 +17,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const ROOT_DIR = path.resolve(__dirname, '..')
 export const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT_DIR, 'data')
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads', 'images')
+export const VIDEOS_DIR = path.join(DATA_DIR, 'uploads', 'videos')
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true })
+fs.mkdirSync(VIDEOS_DIR, { recursive: true })
 
 export const db = new DatabaseSync(path.join(DATA_DIR, 'eixoia.db'))
 
@@ -93,7 +102,8 @@ db.exec(`
     description TEXT NOT NULL DEFAULT '',
     cost INTEGER NOT NULL DEFAULT 1,
     enabled INTEGER NOT NULL DEFAULT 1,
-    sort_order INTEGER NOT NULL DEFAULT 0
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'chat'
   );
 
   CREATE TABLE IF NOT EXISTS providers (
@@ -115,6 +125,24 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_images_user ON images(user_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS videos (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    prompt TEXT NOT NULL,
+    model TEXT NOT NULL,
+    duration INTEGER NOT NULL DEFAULT 5,
+    resolution TEXT NOT NULL DEFAULT '',
+    aspect_ratio TEXT NOT NULL DEFAULT '16:9',
+    status TEXT NOT NULL DEFAULT 'processing',
+    error TEXT,
+    path TEXT,
+    provider_job_id TEXT,
+    cost INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_videos_user ON videos(user_id, created_at DESC);
 
   CREATE TABLE IF NOT EXISTS invoices (
     id TEXT PRIMARY KEY,
@@ -165,6 +193,27 @@ db.exec(`
 export const nowIso = () => new Date().toISOString()
 export const newId = () => crypto.randomUUID()
 
+/* -------------------------------------------------------------------------- */
+/*                                Migrações                                   */
+/* -------------------------------------------------------------------------- */
+
+function ensureColumn(table: string, column: string, ddl: string): boolean {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+  if (columns.some((c) => c.name === column)) return false
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`)
+  return true
+}
+
+// Bancos criados antes do tipo de modelo existir: adiciona a coluna e classifica o que já existe.
+if (ensureColumn('ai_models', 'kind', "kind TEXT NOT NULL DEFAULT 'chat'")) {
+  const rows = db.prepare('SELECT id, name FROM ai_models').all() as { id: string; name: string }[]
+  const update = db.prepare('UPDATE ai_models SET kind = ? WHERE id = ?')
+  for (const row of rows) {
+    const kind = classifyModelKind({ id: row.id, name: row.name })
+    if (kind !== 'chat') update.run(kind, row.id)
+  }
+}
+
 export function providerOfKnownModel(provider: string): boolean {
   return ['openai', 'anthropic', 'google', 'deepseek'].includes(provider)
 }
@@ -197,6 +246,16 @@ export function getImageCosts(): Record<string, number> {
   }[]
   const costs: Record<string, number> = {}
   for (const row of rows) costs[row.key.slice('image_cost:'.length)] = Number(row.int_value)
+  return costs
+}
+
+export function getVideoCosts(): Record<string, number> {
+  const rows = db.prepare(`SELECT key, int_value FROM app_settings WHERE key LIKE 'video_cost:%'`).all() as {
+    key: string
+    int_value: number
+  }[]
+  const costs: Record<string, number> = {}
+  for (const row of rows) costs[row.key.slice('video_cost:'.length)] = Number(row.int_value)
   return costs
 }
 
@@ -311,6 +370,11 @@ function seedIfEmpty(): void {
   for (const model of IMAGE_MODELS) {
     const key = imageCostKey(model.id)
     if (!getSetting(key)) setSetting(key, { int: model.marketCost, text: '' })
+  }
+  // Preços padrão dos vídeos (créditos por segundo) — só define quando ainda não existe
+  for (const model of VIDEO_MODELS) {
+    const key = videoCostKey(model.id)
+    if (!getSetting(key)) setSetting(key, { int: model.marketCostPerSecond, text: '' })
   }
   if (!getSetting('credit_price_cents_per_1000')) {
     setSetting('credit_price_cents_per_1000', { int: PIX_DEFAULT_PRICE_CENTS_PER_1000, text: '' })

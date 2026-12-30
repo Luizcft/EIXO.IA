@@ -147,7 +147,9 @@ export function UsageTab() {
           cells: [
             <div key="m" className="min-w-0">
               <div className="truncate font-mono text-xs">{model.model}</div>
-              <div className="text-[11px] text-muted-foreground">{model.kind === 'image' ? 'Imagens' : 'Chat'}</div>
+              <div className="text-[11px] text-muted-foreground">
+                {model.kind === 'image' ? 'Imagens' : model.kind === 'video' ? 'Vídeos' : 'Chat'}
+              </div>
             </div>,
             num(model.requests),
             num(model.input_tokens),

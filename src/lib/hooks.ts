@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { NITRO_MODEL, NITRO_MODEL_NAME, NITRO_DESCRIPTION, type ImageModelOption } from '@shared/providers'
-import type { Conversation, ImageItem, ModelInfo, PixSettings, Profile, Project } from '@shared/types'
+import {
+  NITRO_MODEL,
+  NITRO_MODEL_NAME,
+  NITRO_DESCRIPTION,
+  type ImageModelOption,
+  type VideoModelOption,
+} from '@shared/providers'
+import type { Conversation, ImageItem, ModelInfo, PixSettings, Profile, Project, VideoItem } from '@shared/types'
 import { api } from './api'
 
 const MODEL_STORAGE_KEY = 'eixo:model'
@@ -27,7 +33,13 @@ const nitroModel: SelectedModel = {
   cost: 0,
   enabled: true,
   sort_order: 0,
+  kind: 'chat',
   isNitro: true,
+}
+
+/** Um modelo só pode ser usado no chat quando o tipo principal dele é "chat". */
+export function isChatModel(model: { kind?: string | null }): boolean {
+  return !model.kind || model.kind === 'chat'
 }
 
 export function useModels() {
@@ -38,15 +50,24 @@ export function useModels() {
   })
 }
 
-/** Modelos que o Eixo Nitro pode escolher (todos os habilitados; prefere os que não são :free). */
+/** Modelos de chat habilitados (exclui modelos de imagem e vídeo). */
+export function useChatModels() {
+  const query = useModels()
+  const chatModels = useMemo(() => (query.data ?? []).filter(isChatModel), [query.data])
+  return { ...query, data: chatModels }
+}
+
+/** Modelos que o Eixo Nitro pode escolher (apenas chat; prefere os que não são :free). */
 export function nitroCandidates(models: ModelInfo[]): ModelInfo[] {
-  const paid = models.filter((m) => !m.id.endsWith(':free'))
-  return paid.length ? paid : models
+  const chat = models.filter(isChatModel)
+  const paid = chat.filter((m) => !m.id.endsWith(':free'))
+  return paid.length ? paid : chat
 }
 
 /** Seleção global de modelo (compartilhada entre header, home, chat, agentes). */
 export function useModelSelection() {
-  const { data: models = [] } = useModels()
+  const { data: allModels = [] } = useModels()
+  const models = useMemo(() => allModels.filter(isChatModel), [allModels])
   const [stored, setStored] = useState<string | null>(() => {
     try {
       return localStorage.getItem(MODEL_STORAGE_KEY)
@@ -120,6 +141,33 @@ export function useImageOptions() {
     queryFn: () =>
       api<{ models: ImageModelOption[]; categories: [string, string][]; costs: Record<string, number> }>('/image-options'),
     staleTime: 30_000,
+  })
+}
+
+export function useVideoCosts() {
+  return useQuery({
+    queryKey: ['video-costs'],
+    queryFn: () => api<{ costs: Record<string, number> }>('/video-costs').then((r) => r.costs),
+    staleTime: 30_000,
+  })
+}
+
+export function useVideoOptions() {
+  return useQuery({
+    queryKey: ['video-options'],
+    queryFn: () =>
+      api<{ models: VideoModelOption[]; categories: [string, string][]; costs: Record<string, number> }>('/video-options'),
+    staleTime: 30_000,
+  })
+}
+
+export function useVideos() {
+  return useQuery({
+    queryKey: ['videos'],
+    queryFn: () => api<VideoItem[]>('/videos'),
+    staleTime: 2_000,
+    // Enquanto houver vídeo em geração, atualiza a lista a cada 3 segundos.
+    refetchInterval: (query) => (query.state.data?.some((video) => video.status === 'processing') ? 3_000 : false),
   })
 }
 

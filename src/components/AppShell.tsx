@@ -5,6 +5,7 @@ import {
   Bot,
   Check,
   ChevronDown,
+  Clapperboard,
   Coins,
   Folder,
   FolderInput,
@@ -41,7 +42,7 @@ import {
   ProviderBadge,
 } from './ui'
 
-export type ShellSection = 'chat' | 'agents' | 'images' | 'profile' | 'admin'
+export type ShellSection = 'chat' | 'agents' | 'images' | 'videos' | 'profile' | 'admin'
 
 export function AppShell({ children, section = 'chat' }: { children: ReactNode; section?: ShellSection }) {
   const { user, loading } = useAuth()
@@ -131,6 +132,13 @@ function Rail({ section, email }: { section: ShellSection; email: string }) {
           <ImageIcon className="size-5" />
         </span>
         Imagens
+      </Link>
+
+      <Link to="/videos" className={itemClass(section === 'videos')}>
+        <span className={iconBox(section === 'videos')}>
+          <Clapperboard className="size-5" />
+        </span>
+        Vídeos
       </Link>
 
       {isAdmin && (
@@ -256,6 +264,7 @@ function Header({ section, onToggle }: { section: ShellSection; onToggle: () => 
 
       {section === 'agents' && <h1 className="font-display text-sm font-semibold">Agentes</h1>}
       {section === 'images' && <h1 className="font-display text-sm font-semibold">Geração de imagens</h1>}
+      {section === 'videos' && <h1 className="font-display text-sm font-semibold">Geração de vídeos</h1>}
       {section === 'profile' && <h1 className="font-display text-sm font-semibold">Meu perfil</h1>}
       {section === 'admin' && <h1 className="font-display text-sm font-semibold">Administração</h1>}
 

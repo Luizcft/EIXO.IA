@@ -7,11 +7,22 @@ import {
   API_STYLES,
   IMAGE_MODELS,
   IMAGE_MODEL_CATEGORIES,
+  VIDEO_MODELS,
+  VIDEO_MODEL_CATEGORIES,
+  classifyModelKind,
   imageCostFor,
   imageCostKey,
   imageModelName,
+  isModelKind,
+  modelKindLabel,
+  modelKindPlural,
   slugifyProvider,
+  videoCostFor,
+  videoCostKey,
+  videoModelName,
+  videoModelOption,
   type ApiStyle,
+  type ModelKind,
 } from '../shared/providers'
 import {
   PIX_MAX_CREDITS,
@@ -21,10 +32,12 @@ import {
 } from '../shared/pix'
 import {
   UPLOADS_DIR,
+  VIDEOS_DIR,
   db,
   getImageCosts,
   getPixSettings,
   getSetting,
+  getVideoCosts,
   newId,
   nowIso,
   setSetting,
@@ -56,11 +69,13 @@ import {
   resolveChatTarget,
   resolveProvider,
   streamChat,
+  testProviderConnection,
   upsertProvider,
   deleteProvider,
   type ChatMessage,
 } from './providers'
 import { extensionFromMime, generateImage, type ImageReference } from './images'
+import { assertVideoProviderReady, expireStaleVideos, runVideoJob } from './videos'
 
 /* -------------------------------------------------------------------------- */
 /*                                  Helpers                                   */
@@ -123,6 +138,26 @@ function mapModel(row: Record<string, any> | undefined) {
     cost: Number(row.cost),
     enabled: !!row.enabled,
     sort_order: Number(row.sort_order),
+    kind: (isModelKind(row.kind) ? row.kind : 'chat') as ModelKind,
+  }
+}
+
+function mapVideo(row: Record<string, any> | undefined) {
+  if (!row) return null as any
+  const publicPath = (row.path ?? null) as string | null
+  return {
+    id: row.id as string,
+    prompt: row.prompt as string,
+    model: row.model as string,
+    duration: Number(row.duration) || 0,
+    resolution: (row.resolution ?? '') as string,
+    aspect_ratio: (row.aspect_ratio ?? '16:9') as string,
+    status: (row.status ?? 'processing') as 'processing' | 'completed' | 'failed',
+    error: (row.error ?? null) as string | null,
+    url: publicPath,
+    cost: Number(row.cost) || 0,
+    created_at: row.created_at as string,
+    updated_at: (row.updated_at ?? row.created_at) as string,
   }
 }
 
@@ -373,9 +408,11 @@ api.get('/profile', requireAuth, (req, res) => {
   res.json({ display_name: user.display_name, credits: user.credits })
 })
 
-api.get('/models', requireAuth, (_req, res) => {
+api.get('/models', requireAuth, (req, res) => {
   const rows = db.prepare('SELECT * FROM ai_models WHERE enabled = 1 ORDER BY sort_order, name').all() as Record<string, any>[]
-  res.json(rows.map(mapModel))
+  const models = rows.map(mapModel)
+  const kind = typeof req.query.kind === 'string' ? req.query.kind : ''
+  res.json(isModelKind(kind) ? models.filter((m) => m.kind === kind) : models)
 })
 
 api.get('/image-costs', requireAuth, (_req, res) => {
@@ -384,6 +421,14 @@ api.get('/image-costs', requireAuth, (_req, res) => {
 
 api.get('/image-options', requireAuth, (_req, res) => {
   res.json({ models: IMAGE_MODELS, categories: IMAGE_MODEL_CATEGORIES, costs: getImageCosts() })
+})
+
+api.get('/video-costs', requireAuth, (_req, res) => {
+  res.json({ costs: getVideoCosts() })
+})
+
+api.get('/video-options', requireAuth, (_req, res) => {
+  res.json({ models: VIDEO_MODELS, categories: VIDEO_MODEL_CATEGORIES, costs: getVideoCosts() })
 })
 
 api.get('/pix-settings', requireAuth, (_req, res) => {
@@ -557,10 +602,12 @@ api.post(
     const lastUser = [...uiMessages].reverse().find((m: { role: string }) => m.role === 'user')
     if (!lastUser) fail(400, 'Envie uma mensagem para continuar.')
 
-    const enabledModels = (db.prepare('SELECT * FROM ai_models WHERE enabled = 1 ORDER BY sort_order, name').all() as Record<string, any>[]).map(
+    const allEnabled = (db.prepare('SELECT * FROM ai_models WHERE enabled = 1 ORDER BY sort_order, name').all() as Record<string, any>[]).map(
       mapModel,
     )
-    if (!enabledModels.length) fail(400, 'Nenhum modelo disponível no momento.')
+    // O chat (e o Eixo Nitro) só usa modelos cujo tipo principal é "chat".
+    const enabledModels = allEnabled.filter((m) => m.kind === 'chat')
+    if (!enabledModels.length) fail(400, 'Nenhum modelo de chat disponível no momento.')
 
     const history: ChatMessage[] = uiMessages.map((m: { role: 'user' | 'assistant'; parts: { type: string; text?: string }[] }) => ({
       role: m.role,
@@ -570,7 +617,16 @@ api.post(
     let model = enabledModels[0]
     if (requestedModel && requestedModel !== 'eixo:nitro') {
       const found = enabledModels.find((m) => m.id === requestedModel)
-      if (!found) fail(400, 'Modelo indisponível. Escolha outro modelo no topo da conversa.')
+      if (!found) {
+        const other = allEnabled.find((m) => m.id === requestedModel)
+        if (other) {
+          fail(
+            400,
+            `Este modelo é de ${modelKindLabel(other.kind).toLowerCase()} e não pode ser usado no chat. Use a aba ${modelKindPlural(other.kind)}.`,
+          )
+        }
+        fail(400, 'Modelo indisponível. Escolha outro modelo no topo da conversa.')
+      }
       model = found!
     } else {
       const callable = enabledModels.filter((m) => {
@@ -961,6 +1017,109 @@ api.post(
   }),
 )
 
+/* --------------------------------- Vídeos --------------------------------- */
+
+api.get('/videos', requireAuth, (req, res) => {
+  expireStaleVideos(req.user!.id)
+  const rows = db
+    .prepare('SELECT * FROM videos WHERE user_id = ? ORDER BY created_at DESC LIMIT 60')
+    .all(req.user!.id) as Record<string, any>[]
+  res.json(rows.map(mapVideo))
+})
+
+api.get('/uploads/videos/:file', (req, res) => {
+  const file = path.basename(param(req, 'file'))
+  const fullPath = path.join(VIDEOS_DIR, file)
+  if (!fs.existsSync(fullPath)) {
+    res.status(404).end()
+    return
+  }
+  // res.sendFile aceita Range (necessário para avançar/voltar no player de vídeo)
+  res.setHeader('Cache-Control', 'public, max-age=3600')
+  res.sendFile(fullPath)
+})
+
+api.delete('/videos/:id', requireAuth, (req, res) => {
+  const row = db.prepare('SELECT * FROM videos WHERE id = ? AND user_id = ?').get(param(req, 'id'), req.user!.id) as
+    | Record<string, any>
+    | undefined
+  if (!row) fail(404, 'Vídeo não encontrado.')
+  if (row!.status === 'processing') fail(400, 'Este vídeo ainda está sendo gerado. Aguarde para excluí-lo.')
+  if (row!.path) {
+    try {
+      fs.rmSync(path.join(VIDEOS_DIR, path.basename(String(row!.path))), { force: true })
+    } catch {
+      /* ignore */
+    }
+  }
+  db.prepare('DELETE FROM videos WHERE id = ?').run(row!.id)
+  res.json({ ok: true })
+})
+
+api.post(
+  '/generate-video',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const user = req.user!
+    const prompt = asString(req.body?.prompt, 2000)
+    if (prompt.length < 3) fail(400, 'Descreva o vídeo que você quer criar (mínimo de 3 caracteres).')
+
+    const requestedModel = asString(req.body?.model, 120)
+    const option = VIDEO_MODELS.find((m) => m.id === requestedModel) ?? VIDEO_MODELS[0]
+
+    const rawDuration = req.body?.duration === undefined || req.body?.duration === '' || req.body?.duration === null ? null : Number(req.body.duration)
+    const duration = rawDuration === null ? (option.durations.includes(5) ? 5 : option.durations[0]) : rawDuration
+    if (!Number.isFinite(duration) || !option.durations.includes(duration)) {
+      fail(400, `Duração inválida para ${option.name}. Escolha entre ${option.durations.join(', ')} segundos.`)
+    }
+
+    const rawResolution = asString(req.body?.resolution, 20)
+    const resolution = rawResolution || option.resolutions[0]
+    if (!option.resolutions.includes(resolution)) {
+      fail(400, `Resolução inválida para ${option.name}. Escolha entre ${option.resolutions.join(', ')}.`)
+    }
+
+    const rawAspect = asString(req.body?.aspect_ratio, 10)
+    const aspectRatio = rawAspect || option.aspectRatios[0]
+    if (!option.aspectRatios.includes(aspectRatio)) {
+      fail(400, `Proporção inválida para ${option.name}. Escolha entre ${option.aspectRatios.join(', ')}.`)
+    }
+
+    const cost = videoCostFor(option.id, duration, getVideoCosts())
+    if (getCredits(user.id) < cost) {
+      fail(402, `Créditos insuficientes para gerar este vídeo (${cost} créditos).`, 'insufficient_credits')
+    }
+
+    // Valida o provedor antes de cobrar (erros de configuração não consomem créditos)
+    try {
+      assertVideoProviderReady(option.id)
+    } catch (error) {
+      if (error instanceof ProviderError) fail(error.status >= 400 && error.status < 500 ? error.status : 400, error.message)
+      throw error
+    }
+
+    const id = newId()
+    const now = nowIso()
+    // Cobra no aceite do pedido; se a geração falhar, os créditos são devolvidos automaticamente.
+    db.prepare('UPDATE profiles SET credits = credits - ?, updated_at = ? WHERE id = ?').run(cost, now, user.id)
+    const balance = getCredits(user.id)
+    db.prepare(
+      `INSERT INTO credit_transactions (id, user_id, amount, balance_after, kind, note, created_at)
+       VALUES (?, ?, ?, ?, 'spend', ?, ?)`,
+    ).run(newId(), user.id, -cost, balance, `Vídeo · ${videoModelName(option.id)} (${duration}s)`, now)
+    db.prepare(
+      `INSERT INTO videos (id, user_id, prompt, model, duration, resolution, aspect_ratio, status, error, path, provider_job_id, cost, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'processing', NULL, NULL, NULL, ?, ?, ?)`,
+    ).run(id, user.id, prompt, option.id, duration, resolution, aspectRatio, cost, now, now)
+
+    const row = db.prepare('SELECT * FROM videos WHERE id = ?').get(id)
+    res.status(202).json({ video: mapVideo(row), credits: balance, cost })
+
+    // Geração assíncrona: o frontend acompanha pela lista de vídeos (status "processing" → "completed"/"failed").
+    void runVideoJob(id)
+  }),
+)
+
 /* ------------------------------ Faturas / Pix ----------------------------- */
 
 api.get('/invoices/mine', requireAuth, (req, res) => {
@@ -1306,9 +1465,12 @@ admin.post('/models', (req, res) => {
   if (existing) fail(409, 'Esse modelo já existe.', 'model_exists')
   const maxOrder = Number((db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS n FROM ai_models').get() as { n: number }).n)
   const sortOrder = req.body?.sort_order !== undefined && Number.isFinite(Number(req.body.sort_order)) ? Number(req.body.sort_order) : maxOrder + 1
+  // Tipo principal: usa o informado (ex.: detectado pelo provedor) ou identifica automaticamente pelo código/nome.
+  const requestedKind = asString(req.body?.kind, 10)
+  const kind: ModelKind = isModelKind(requestedKind) ? requestedKind : classifyModelKind({ id, name })
   db.prepare(
-    'INSERT INTO ai_models (id, name, provider, description, cost, enabled, sort_order) VALUES (?, ?, ?, ?, ?, 1, ?)',
-  ).run(id, name, provider, description, cost, sortOrder)
+    'INSERT INTO ai_models (id, name, provider, description, cost, enabled, sort_order, kind) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+  ).run(id, name, provider, description, cost, sortOrder, kind)
   res.status(201).json(mapModel(db.prepare('SELECT * FROM ai_models WHERE id = ?').get(id)))
 })
 
@@ -1318,6 +1480,13 @@ admin.post(
     const id = asString(req.body?.id, 250)
     const row = db.prepare('SELECT * FROM ai_models WHERE id = ?').get(id) as Record<string, any> | undefined
     if (!row) fail(404, 'Modelo não encontrado.')
+    const rowKind: ModelKind = isModelKind(row!.kind) ? row!.kind : 'chat'
+    if (rowKind !== 'chat') {
+      fail(
+        400,
+        `"${row!.name}" é um modelo de ${modelKindLabel(rowKind).toLowerCase()} e não responde no chat. Para testá-lo, gere um ${rowKind === 'image' ? 'imagem na aba Imagens' : 'vídeo na aba Vídeos'}.`,
+      )
+    }
     let reply = ''
     try {
       for await (const chunk of streamChat({
@@ -1343,14 +1512,18 @@ admin.patch('/models/:id', (req, res) => {
   const cost = req.body?.cost !== undefined ? Number.parseInt(String(req.body.cost), 10) : Number(row!.cost)
   const sortOrder = req.body?.sort_order !== undefined ? Number(req.body.sort_order) || 0 : Number(row!.sort_order)
   const enabled = req.body?.enabled !== undefined ? (req.body.enabled ? 1 : 0) : row!.enabled
+  const currentKind: ModelKind = isModelKind(row!.kind) ? row!.kind : 'chat'
+  if (req.body?.kind !== undefined && !isModelKind(req.body.kind)) fail(400, 'Tipo de modelo inválido. Use chat, image ou video.')
+  const kind: ModelKind = req.body?.kind !== undefined ? (req.body.kind as ModelKind) : currentKind
   if (!name) fail(400, 'Informe um nome.')
   if (!Number.isFinite(cost) || cost < 1 || cost > 1000) fail(400, 'Custo deve ficar entre 1 e 1000.')
-  db.prepare('UPDATE ai_models SET name = ?, description = ?, cost = ?, sort_order = ?, enabled = ? WHERE id = ?').run(
+  db.prepare('UPDATE ai_models SET name = ?, description = ?, cost = ?, sort_order = ?, enabled = ?, kind = ? WHERE id = ?').run(
     name,
     description,
     cost,
     sortOrder,
     enabled,
+    kind,
     row!.id,
   )
   res.json(mapModel(db.prepare('SELECT * FROM ai_models WHERE id = ?').get(row!.id)))
@@ -1459,14 +1632,27 @@ admin.post(
     const provider = listProvidersForAdmin().find((p) => p.id === param(req, 'id'))
     if (!provider) fail(404, 'Provedor não encontrado.')
     try {
-      const models = await listProviderModels(param(req, 'id'))
-      res.json({ ok: true, count: models.length, sample: models.slice(0, 8) })
+      const result = await testProviderConnection(param(req, 'id'))
+      const kinds = { chat: 0, image: 0, video: 0 }
+      for (const model of result.models) kinds[model.kind] += 1
+      res.json({ ok: true, count: result.count, sample: result.sample, kinds })
     } catch (error) {
       if (error instanceof ProviderError) fail(400, error.message)
       throw error
     }
   }),
 )
+
+/* ---- Preços dos vídeos (créditos por segundo) ---- */
+
+admin.put('/video-costs', (req, res) => {
+  const modelId = asString(req.body?.modelId, 160)
+  const cost = Number.parseInt(String(req.body?.cost ?? ''), 10)
+  if (!VIDEO_MODELS.some((m) => m.id === modelId)) fail(404, 'Modelo de vídeo não encontrado.')
+  if (!Number.isFinite(cost) || cost < 1 || cost > 100_000) fail(400, 'Use um valor entre 1 e 100000.')
+  setSetting(videoCostKey(modelId), { int: cost })
+  res.json({ ok: true, costs: getVideoCosts() })
+})
 
 /* ---- Preços das imagens ---- */
 

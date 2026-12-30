@@ -20,8 +20,10 @@ const { api } = await import('./routes')
 const { ensureAdminUser } = await import('./auth')
 const { listProvidersForAdmin } = await import('./providers')
 const { DATA_DIR } = await import('./db')
+const { reconcileOrphanVideos } = await import('./videos')
 
 ensureAdminUser()
+reconcileOrphanVideos()
 
 const app = express()
 app.disable('x-powered-by')

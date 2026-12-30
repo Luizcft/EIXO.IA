@@ -1,4 +1,4 @@
-import type { ProviderId } from './providers'
+import type { ModelKind, ProviderId } from './providers'
 
 export interface SessionUser {
   id: string
@@ -21,6 +21,8 @@ export interface ModelInfo {
   cost: number
   enabled: boolean
   sort_order: number
+  /** Tipo principal do modelo: chat, imagem ou vídeo. */
+  kind: ModelKind
 }
 
 export interface Conversation {
@@ -80,6 +82,23 @@ export interface ImageItem {
   created_at?: string
 }
 
+export type VideoStatus = 'processing' | 'completed' | 'failed'
+
+export interface VideoItem {
+  id: string
+  prompt: string
+  model: string
+  duration: number
+  resolution: string
+  aspect_ratio: string
+  status: VideoStatus
+  error: string | null
+  url: string | null
+  cost: number
+  created_at: string
+  updated_at?: string
+}
+
 export interface Invoice {
   id: string
   number: number
@@ -134,11 +153,12 @@ export interface UsageUserRow {
 }
 
 export interface UsageModelRow {
-  kind: 'chat' | 'image' | string
+  kind: 'chat' | 'image' | 'video' | string
   model: string
   requests: number
   input_tokens: number
   output_tokens: number
+  credits?: number
 }
 
 export interface UsageDayRow {
