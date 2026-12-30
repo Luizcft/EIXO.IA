@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "description": "Eixo.IA — Todos os modelos de IA em um só lugar",
+  "main": "electron/main.js",
   "engines": {
     "node": ">=22.13"
   },
@@ -49,8 +50,21 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",
     "concurrently": "^10.1.0",
+    "electron": "^45.8.3",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
+  },
+  "build": {
+    "appId": "eixoia",
+    "productName": "Eixo.IA",
+    "asar": false,
+    "files": [
+      "dist/**/*",
+      "server/**/*",
+      "shared/**/*",
+      "electron/**/*"
+    ]
   }
 }

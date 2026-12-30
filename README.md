@@ -189,6 +189,17 @@ Os dados gerados em tempo de execução (`data/`) e `.env` não são versionados
 | `npm start` | Sobe o servidor Express servindo API + `dist/` na porta 8787 |
 | `npm run typecheck` | `tsc --noEmit` |
 
+## Executável (Windows)
+
+O app pode ser empacotado como aplicativo desktop com **Electron** + **electron-builder**:
+
+```bash
+npm run build        # gera dist/ (frontend)
+npx electron-builder --win   # gera dist\win-unpacked\Eixo.IA.exe (portátil) e dist\Eixo.IA Setup 1.0.0.exe (instalador)
+```
+
+O executável inicia o servidor da API (`server/index.ts` via `tsx`) e abre o frontend servido na porta 8787. Para configurar chaves/provedores, coloque um `.env` na pasta do executável (ou use as variáveis de ambiente).
+
 ## Estrutura
 
 ```
