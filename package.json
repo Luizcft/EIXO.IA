@@ -59,6 +59,7 @@
   "build": {
     "appId": "eixoia",
     "productName": "Eixo.IA",
+    "icon": "build/icon.ico",
     "asar": false,
     "files": [
       "dist/**/*",
